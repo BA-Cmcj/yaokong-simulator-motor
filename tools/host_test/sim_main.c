@@ -197,9 +197,16 @@ static void rc_set(int16_t lx, int16_t ly, int16_t rx, int16_t ry,
     g_rc.link_valid = (enabled != 0U) ? 1U : 0U;
 }
 
+/** 模式开关（滑块 1）：0 = 速度，1 = 角度 */
+static void rc_mode(uint8_t angle)
+{
+    g_rc.sliders[0] = (angle != 0U) ? 1U : 0U;
+}
+
 /** 回中、断链、把电机停下来 */
 static void rest(void)
 {
+    g_rc.sliders[0] = 0U;
     rc_set(0, 0, 0, 0, 0, 0);
     step(300);
 }
@@ -227,7 +234,8 @@ static uint16_t crc16(const uint8_t *p)
     return crc;
 }
 
-static void rc_frame(int16_t lx, int16_t ly, int16_t rx, int16_t ry, uint8_t enabled)
+static void rc_frame(int16_t lx, int16_t ly, int16_t rx, int16_t ry,
+                     uint16_t slider0, uint8_t enabled)
 {
     static uint8_t seq = 1;
     uint8_t  f[20] = {0};
@@ -249,6 +257,9 @@ static void rc_frame(int16_t lx, int16_t ly, int16_t rx, int16_t ry, uint8_t ena
         f[4U + 2U * i] = (uint8_t)((uint16_t)v & 0xFFU);
         f[5U + 2U * i] = (uint8_t)(((uint16_t)v >> 8) & 0xFFU);
     }
+
+    f[12] = (uint8_t)(slider0 & 0xFFU);         /* 滑块 1（模式开关） */
+    f[13] = (uint8_t)((slider0 >> 8) & 0xFFU);
 
     f[16] = enabled ? 0x01U : 0x02U;    /* bit0 使能，bit1 急停 */
     f[17] = 0U;
@@ -275,6 +286,7 @@ static void test_powerup(void)
     CHECK(g_m3508_cmd == 0);
     CHECK(g_gm6020_state == 0U);
     CHECK(g_m3508_state == 0U);
+    CHECK(g_m3508_mode == MOTOR_MODE_SPEED);    /* 开关默认 0 = 速度 */
 }
 
 static void test_arm(void)
@@ -328,11 +340,22 @@ static void test_m3508_speed(void)
     step(1500);
     CHECK(g_m3508_target_rpm == 0);
     CHECK_NEAR(g_m3508_rpm, 0.0f, 30.0f);
+
+    /* 速度模式下左右轴不切模式（模式只认滑块 1） */
+    rc_set(800, 0, 0, 0, 1, 0);
+    step(300);
+    CHECK(g_m3508_mode == MOTOR_MODE_SPEED);
+    CHECK(g_m3508_target_rpm == 0);
+
+    rc_set(0, 0, 0, 0, 1, 0);
+    step(300);
 }
 
 static void test_m3508_angle(void)
 {
-    printf("[4] 左摇杆左右 -> 3508 角度（自动锁存）\n");
+    printf("[4] 滑块=1 + 左摇杆左右 -> 3508 角度\n");
+
+    rc_mode(1);
 
     /* 左 50%：-((500-60)/940)*360 ≈ -168.5° */
     rc_set(-500, 0, 0, 0, 1, 0);
@@ -342,23 +365,33 @@ static void test_m3508_angle(void)
     CHECK_NEAR(g_m3508_target_deg, -168.5f, 2.0f);
     CHECK_NEAR(g_m3508_angle_deg, -168.5f, 8.0f);
 
+    /* 角度模式下上下轴不切模式 */
+    rc_set(-500, 800, 0, 0, 1, 0);
+    step(500);
+    CHECK(g_m3508_mode == MOTOR_MODE_ANGLE);
+    CHECK_NEAR(g_m3508_target_deg, -168.5f, 2.0f);
+
     /* 右 25%：+(250-60)/940*360 ≈ +72.8° */
     rc_set(250, 0, 0, 0, 1, 0);
     step(4000);
     CHECK_NEAR(g_m3508_target_deg, 72.8f, 2.0f);
     CHECK_NEAR(g_m3508_angle_deg, 72.8f, 8.0f);
 
-    /* 回中：目标回 0°，保持角度模式 */
+    /* 回中：目标回 0°，角度模式不变 */
     rc_set(0, 0, 0, 0, 1, 0);
     step(5000);
     CHECK(g_m3508_mode == MOTOR_MODE_ANGLE);
     CHECK_NEAR(g_m3508_target_deg, 0.0f, 0.5f);
     CHECK_NEAR(g_m3508_angle_deg, 0.0f, 8.0f);
+
+    rc_mode(0);
 }
 
 static void test_gm6020(void)
 {
     printf("[5] 右摇杆 -> 6020 速度 / 角度\n");
+
+    rc_mode(0);
 
     /* 上 30%：60 + (300-60)/940*(320-60) ≈ 126.4 rpm */
     rc_set(0, 0, 0, 300, 1, 0);
@@ -375,7 +408,8 @@ static void test_gm6020(void)
     CHECK_NEAR(g_gm6020_target_rpm, -126.4f, 3.0f);
     CHECK_NEAR(g_gm6020_rpm, -126.4f, 20.0f);
 
-    /* 右满偏：角度 +360° */
+    /* 切角度模式：右满偏 = +360° */
+    rc_mode(1);
     rc_set(0, 0, 1000, 0, 1, 0);
     step(6000);
 
@@ -388,6 +422,8 @@ static void test_gm6020(void)
     step(8000);
     CHECK_NEAR(g_gm6020_target_deg, -360.0f, 1.0f);
     CHECK_NEAR(g_gm6020_angle_deg, -360.0f, 12.0f);
+
+    rc_mode(0);
 }
 
 static void test_sweep(void)
@@ -396,6 +432,8 @@ static void test_sweep(void)
     int16_t i;
 
     printf("[6] 角度连续扫动（模拟鼠标拖动）\n");
+
+    rc_mode(1);
 
     /* 先停在 -360° */
     rc_set(-1000, 0, 0, 0, 1, 0);
@@ -421,11 +459,15 @@ static void test_sweep(void)
     printf("     扫动过程中最大角度误差 %.1f°\n", max_err);
     CHECK(max_err < 90.0f);
     CHECK_NEAR(g_m3508_angle_deg, 360.0f, 15.0f);
+
+    rc_mode(0);
 }
 
 static void test_speed_then_angle(void)
 {
     printf("[7] 速度转很久后切角度：不会把圈数倒回来\n");
+
+    rc_mode(0);
 
     /* 速度模式 1500 rpm 转 5 秒（约 125 圈） */
     rc_set(0, 1000, 0, 0, 1, 0);
@@ -434,18 +476,23 @@ static void test_speed_then_angle(void)
     CHECK(g_m3508_mode == MOTOR_MODE_SPEED);
     CHECK_NEAR(g_m3508_rpm, 1500.0f, 60.0f);
 
-    /* 直接切角度：当前位置应成为新 0°，只走 -168.5°，而不是倒 125 圈 */
+    /* 拨到角度模式：当前位置应成为新 0°，只走 -168.5°，而不是倒 125 圈 */
+    rc_mode(1);
     rc_set(-500, 0, 0, 0, 1, 0);
     step(5000);
 
     CHECK(g_m3508_mode == MOTOR_MODE_ANGLE);
     CHECK_NEAR(g_m3508_target_deg, -168.5f, 2.0f);
     CHECK_NEAR(g_m3508_angle_deg, -168.5f, 8.0f);
+
+    rc_mode(0);
 }
 
 static void test_failsafe(void)
 {
     printf("[8] 断链 / 急停\n");
+
+    rc_mode(0);
 
     rc_set(0, 500, 0, 0, 1, 0);
     step(1000);
@@ -475,6 +522,8 @@ static void test_feedback_timeout(void)
 {
     printf("[9] 反馈超时 -> 输出 0\n");
 
+    rc_mode(0);
+
     rc_set(0, 500, 0, 0, 1, 0);
     step(800);
     CHECK(g_m3508_online == 1U);
@@ -497,12 +546,13 @@ static void test_rc_frame(void)
     printf("[11] 遥控帧解析（UART 链路）\n");
 
     RC_Reset();
-    rc_frame(100, -200, 300, -400, 1);
+    rc_frame(100, -200, 300, -400, 1, 1);
 
     CHECK(g_rc.axes[0] == 100);
     CHECK(g_rc.axes[1] == -200);
     CHECK(g_rc.axes[2] == 300);
     CHECK(g_rc.axes[3] == -400);
+    CHECK(g_rc.sliders[0] == 1U);       /* 模式开关 = 1（角度） */
     CHECK(g_rc.enabled == 1U);
     CHECK(g_rc.link_valid == 1U);
     CHECK(g_rc.valid_frames == 1U);
